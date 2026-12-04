@@ -2,6 +2,8 @@ package com.lgmagicremote.app
 
 import android.content.Context
 import android.net.wifi.WifiManager
+import android.os.Handler
+import android.os.Looper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -14,6 +16,7 @@ import org.json.JSONObject
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.NetworkInterface
 import java.net.SocketTimeoutException
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
@@ -25,33 +28,43 @@ import javax.net.ssl.X509TrustManager
 
 data class DiscoveredTv(val ip: String, val server: String)
 
-class LgWebOsClient(private val context: Context) {
-    private val prefs = context.getSharedPreferences("lg_magic_remote", Context.MODE_PRIVATE)
+class LgWebOsClient(context: Context) {
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences("lg_magic_remote", Context.MODE_PRIVATE)
     private val reqCounter = AtomicInteger(1)
+    private val mainHandler = Handler(Looper.getMainLooper())
 
-    private var mainWs: WebSocket? = null
-    private var pointerWs: WebSocket? = null
-    private var pointerReqId: String? = null
+    @Volatile private var mainWs: WebSocket? = null
+    @Volatile private var pointerWs: WebSocket? = null
+    @Volatile private var pointerReqId: String? = null
 
+    @Volatile
     var isPaired: Boolean = false
         private set
 
+    /** Always invoked on the main thread. */
     var onStatusChange: ((paired: Boolean, message: String) -> Unit)? = null
 
+    private fun postStatus(paired: Boolean, message: String) {
+        mainHandler.post { onStatusChange?.invoke(paired, message) }
+    }
+
+    // The TV uses a self-signed certificate on wss://:3001, so trust it. This is a LAN-only remote.
     private val client: OkHttpClient by lazy {
-        val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
+        val trustAll = object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
             override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
             override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-        })
+        }
         val sslContext = SSLContext.getInstance("TLS").apply {
-            init(null, trustAll, SecureRandom())
+            init(null, arrayOf<TrustManager>(trustAll), SecureRandom())
         }
         OkHttpClient.Builder()
-            .sslSocketFactory(sslContext.socketFactory, trustAll[0] as X509TrustManager)
+            .sslSocketFactory(sslContext.socketFactory, trustAll)
             .hostnameVerifier { _, _ -> true }
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS)
+            .pingInterval(15, TimeUnit.SECONDS) // detect a dead TV connection
             .build()
     }
 
@@ -62,10 +75,12 @@ class LgWebOsClient(private val context: Context) {
         prefs.edit().putString("last_ip", ip).putString("last_mac", mac).apply()
     }
 
-    suspend fun discoverTvs(timeoutMs: Int = 2500): List<DiscoveredTv> = withContext(Dispatchers.IO) {
-        val wifi = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+    // ---------------------------------------------------------------- discovery
+
+    suspend fun discoverTvs(timeoutMs: Int = 3000): List<DiscoveredTv> = withContext(Dispatchers.IO) {
+        val wifi = appContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
         val lock = wifi.createMulticastLock("lg_ssdp_lock").apply {
-            setReferenceCounted(true)
+            setReferenceCounted(false)
             acquire()
         }
         val results = linkedMapOf<String, DiscoveredTv>()
@@ -79,24 +94,26 @@ class LgWebOsClient(private val context: Context) {
                 ).toByteArray(Charsets.UTF_8)
 
             DatagramSocket().use { socket ->
-                socket.soTimeout = timeoutMs
+                socket.soTimeout = 500
                 val group = InetAddress.getByName("239.255.255.250")
-                socket.send(DatagramPacket(query, query.size, group, 1900))
+                // UDP is lossy: send the query twice.
+                repeat(2) { socket.send(DatagramPacket(query, query.size, group, 1900)) }
+
+                val deadline = System.currentTimeMillis() + timeoutMs
                 val buf = ByteArray(4096)
-                while (true) {
+                while (System.currentTimeMillis() < deadline) {
                     try {
                         val packet = DatagramPacket(buf, buf.size)
                         socket.receive(packet)
                         val ip = packet.address.hostAddress ?: continue
+                        if (results.containsKey(ip)) continue
                         val text = String(packet.data, 0, packet.length, Charsets.UTF_8)
-                        if (!results.containsKey(ip)) {
-                            val server = text.lines()
-                                .firstOrNull { it.startsWith("SERVER:", ignoreCase = true) }
-                                ?.substringAfter(":")?.trim() ?: "LG webOS TV"
-                            results[ip] = DiscoveredTv(ip, server)
-                        }
-                    } catch (_: SocketTimeoutException) {
-                        break
+                        val server = text.lines()
+                            .firstOrNull { it.startsWith("SERVER:", ignoreCase = true) }
+                            ?.substringAfter(":")?.trim() ?: "LG webOS TV"
+                        results[ip] = DiscoveredTv(ip, server)
+                    } catch (e: SocketTimeoutException) {
+                        // keep polling until the overall deadline
                     }
                 }
             }
@@ -106,38 +123,68 @@ class LgWebOsClient(private val context: Context) {
         results.values.toList()
     }
 
+    // ------------------------------------------------------------- wake-on-lan
+
     suspend fun sendWakeOnLan(mac: String): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val clean = mac.replace(":", "").replace("-", "").replace(".", "").trim()
-            require(clean.length == 12) { "Invalid MAC format (expected XX:XX:XX:XX:XX:XX)" }
-            val macBytes = ByteArray(6) { i ->
-                clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+            require(Regex("[0-9A-Fa-f]{12}").matches(clean)) {
+                "Invalid MAC (expected XX:XX:XX:XX:XX:XX)"
             }
+            val macBytes = ByteArray(6) { i -> clean.substring(i * 2, i * 2 + 2).toInt(16).toByte() }
             val payload = ByteArray(6 + 16 * 6)
             for (i in 0 until 6) payload[i] = 0xFF.toByte()
-            for (i in 6 until payload.size step 6) {
-                System.arraycopy(macBytes, 0, payload, i, 6)
+            for (i in 6 until payload.size step 6) System.arraycopy(macBytes, 0, payload, i, 6)
+
+            // Global broadcast plus the subnet-directed broadcast of every interface;
+            // many routers/APs only forward the latter.
+            val targets = linkedSetOf("255.255.255.255")
+            runCatching {
+                NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+                    .filter { it.isUp && !it.isLoopback }
+                    .flatMap { it.interfaceAddresses }
+                    .mapNotNull { it.broadcast?.hostAddress }
+                    .forEach { targets.add(it) }
             }
+
             DatagramSocket().use { sock ->
                 sock.broadcast = true
-                sock.send(DatagramPacket(payload, payload.size, InetAddress.getByName("255.255.255.255"), 9))
+                for (addr in targets) {
+                    val inet = InetAddress.getByName(addr)
+                    for (port in intArrayOf(9, 7)) {
+                        sock.send(DatagramPacket(payload, payload.size, inet, port))
+                    }
+                }
             }
         }
     }
 
+    // -------------------------------------------------------------- connection
+
     fun connect(ip: String, useTlsFallback: Boolean = false) {
         disconnect()
         val url = if (useTlsFallback) "wss://$ip:3001" else "ws://$ip:3000"
-        onStatusChange?.invoke(false, "Connecting to $url...")
+        postStatus(false, "Connecting to $url...")
 
-        val request = Request.Builder().url(url).build()
-        mainWs = client.newWebSocket(request, object : WebSocketListener() {
+        val request = try {
+            Request.Builder().url(url).build()
+        } catch (e: IllegalArgumentException) {
+            postStatus(false, "Invalid TV IP: $ip")
+            return
+        }
+
+        val listener = object : WebSocketListener() {
+            // Callbacks from a socket that has since been replaced/closed must not touch state.
+            private fun isCurrent(ws: WebSocket) = ws === mainWs
+
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                onStatusChange?.invoke(false, "Accept pairing prompt on TV...")
+                if (!isCurrent(webSocket)) return
+                postStatus(false, "Accept pairing prompt on TV...")
                 webSocket.send(buildRegisterJson(ip).toString())
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (!isCurrent(webSocket)) return
                 val msg = runCatching { JSONObject(text) }.getOrNull() ?: return
                 val type = msg.optString("type")
                 val id = msg.optString("id")
@@ -149,36 +196,55 @@ class LgWebOsClient(private val context: Context) {
                             prefs.edit().putString("key_$ip", key).apply()
                         }
                         isPaired = true
-                        onStatusChange?.invoke(true, "Paired ($ip)")
+                        postStatus(true, "Paired ($ip)")
                         requestPointerSocket()
                     }
-                    type == "error" -> {
+                    type == "error" && id == REGISTER_ID -> {
+                        // Pairing rejected (user pressed "No" / timed out / bad key).
                         isPaired = false
-                        onStatusChange?.invoke(false, msg.optString("error", "Pairing rejected"))
+                        // A stale saved key can cause this; drop it so the next Pair re-prompts.
+                        prefs.edit().remove("key_$ip").apply()
+                        postStatus(false, msg.optString("error", "Pairing rejected"))
                     }
-                    id == pointerReqId -> {
+                    type == "error" -> {
+                        // A single failed command (e.g. unsupported on this model) must not unpair us.
+                        postStatus(isPaired, msg.optString("error", "Command failed"))
+                    }
+                    pointerReqId != null && id == pointerReqId -> {
                         val sockPath = msg.optJSONObject("payload")?.optString("socketPath")
-                        if (!sockPath.isNullOrEmpty()) {
-                            openPointerSocket(sockPath)
-                        }
+                        if (!sockPath.isNullOrEmpty()) openPointerSocket(sockPath)
                     }
                 }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (!isCurrent(webSocket)) return
                 if (!useTlsFallback && !isPaired) {
                     connect(ip, useTlsFallback = true)
                 } else {
-                    isPaired = false
-                    onStatusChange?.invoke(false, "Connection failed: ${t.localizedMessage ?: "unreachable"}")
+                    teardownAfterDrop()
+                    postStatus(false, "Connection failed: ${t.localizedMessage ?: "unreachable"}")
                 }
             }
 
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                isPaired = false
-                onStatusChange?.invoke(false, "Disconnected")
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(code, null)
             }
-        })
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (!isCurrent(webSocket)) return
+                teardownAfterDrop()
+                postStatus(false, "Disconnected")
+            }
+        }
+        mainWs = client.newWebSocket(request, listener)
+    }
+
+    private fun teardownAfterDrop() {
+        isPaired = false
+        pointerWs?.close(1000, null)
+        pointerWs = null
+        mainWs = null
     }
 
     private fun requestPointerSocket() {
@@ -193,29 +259,61 @@ class LgWebOsClient(private val context: Context) {
 
     private fun openPointerSocket(socketPath: String) {
         pointerWs?.close(1000, null)
-        val req = Request.Builder().url(socketPath).build()
-        pointerWs = client.newWebSocket(req, object : WebSocketListener() {})
+        val req = try {
+            Request.Builder().url(socketPath).build()
+        } catch (e: IllegalArgumentException) {
+            postStatus(isPaired, "Bad pointer socket URL")
+            return
+        }
+        pointerWs = client.newWebSocket(req, object : WebSocketListener() {
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                webSocket.close(code, null)
+            }
+
+            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (webSocket === pointerWs) pointerWs = null
+            }
+
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (webSocket === pointerWs) pointerWs = null
+            }
+        })
     }
 
     fun disconnect() {
         isPaired = false
-        pointerWs?.close(1000, null)
+        val p = pointerWs
+        val m = mainWs
+        // Clear first so late callbacks from these sockets are ignored (see isCurrent()).
         pointerWs = null
-        mainWs?.close(1000, null)
         mainWs = null
+        p?.close(1000, null)
+        m?.close(1000, null)
     }
 
+    // ----------------------------------------------------------------- commands
+
     fun sendSsap(uri: String, payload: JSONObject? = null) {
+        val ws = mainWs
+        if (ws == null || !isPaired) {
+            postStatus(false, "Not connected - tap Pair")
+            return
+        }
         val req = JSONObject()
             .put("type", "request")
             .put("id", "req_${reqCounter.incrementAndGet()}")
             .put("uri", uri)
         if (payload != null) req.put("payload", payload)
-        mainWs?.send(req.toString())
+        ws.send(req.toString())
     }
 
     fun sendButton(name: String) {
-        pointerWs?.send("type:button\nname:$name\n\n")
+        val ws = pointerWs
+        if (ws == null) {
+            postStatus(isPaired, if (isPaired) "Remote channel not ready yet" else "Not connected - tap Pair")
+            return
+        }
+        ws.send("type:button\nname:$name\n\n")
     }
 
     fun sendMove(dx: Int, dy: Int) {
@@ -260,7 +358,11 @@ class LgWebOsClient(private val context: Context) {
 
         return JSONObject()
             .put("type", "register")
-            .put("id", "register_0")
+            .put("id", REGISTER_ID)
             .put("payload", payload)
+    }
+
+    private companion object {
+        const val REGISTER_ID = "register_0"
     }
 }

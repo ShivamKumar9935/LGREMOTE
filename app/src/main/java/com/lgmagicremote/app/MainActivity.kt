@@ -7,6 +7,8 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -46,8 +48,17 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private var gyroSensor: Sensor? = null
     private var gyroActive by mutableStateOf(false)
 
+    // Sub-integer gyro movement is accumulated instead of being rounded away.
+    private var accX = 0f
+    private var accY = 0f
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // App UI is always dark, so keep system-bar icons light regardless of the phone theme.
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
         tvClient = LgWebOsClient(this)
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         gyroSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
@@ -57,12 +68,15 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 MagicRemoteScreen(
                     client = tvClient,
                     gyroActive = gyroActive,
+                    gyroAvailable = gyroSensor != null,
                     onToggleGyro = {
-                        gyroActive = !gyroActive
-                        if (gyroActive && gyroSensor != null) {
+                        if (gyroActive) {
+                            stopGyro()
+                        } else if (gyroSensor != null) {
+                            gyroActive = true
+                            accX = 0f
+                            accY = 0f
                             sensorManager.registerListener(this, gyroSensor, SensorManager.SENSOR_DELAY_GAME)
-                        } else {
-                            sensorManager.unregisterListener(this)
                         }
                     }
                 )
@@ -70,23 +84,35 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         }
     }
 
+    private fun stopGyro() {
+        sensorManager.unregisterListener(this)
+        gyroActive = false
+    }
+
     override fun onSensorChanged(event: SensorEvent?) {
         if (!gyroActive || event == null) return
-        val dx = (-event.values[2] * 18f).roundToInt()
-        val dy = (-event.values[0] * 18f).roundToInt()
-        if (dx != 0 || dy != 0) tvClient.sendMove(dx, dy)
+        // Portrait: yaw (z) -> horizontal, pitch (x) -> vertical.
+        accX += -event.values[2] * 18f
+        accY += -event.values[0] * 18f
+        val dx = accX.toInt()
+        val dy = accY.toInt()
+        if (dx != 0 || dy != 0) {
+            accX -= dx
+            accY -= dy
+            tvClient.sendMove(dx, dy)
+        }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 
     override fun onPause() {
         super.onPause()
-        sensorManager.unregisterListener(this)
-        gyroActive = false
+        stopGyro()
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        tvClient.onStatusChange = null
         tvClient.disconnect()
     }
 }
@@ -95,6 +121,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 fun MagicRemoteScreen(
     client: LgWebOsClient,
     gyroActive: Boolean,
+    gyroAvailable: Boolean,
     onToggleGyro: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
@@ -108,11 +135,12 @@ fun MagicRemoteScreen(
     var showNumPad by remember { mutableStateOf(false) }
     var kbText by remember { mutableStateOf("") }
 
-    LaunchedEffect(Unit) {
+    DisposableEffect(client) {
         client.onStatusChange = { paired, msg ->
             isPaired = paired
             statusText = msg
         }
+        onDispose { client.onStatusChange = null }
     }
 
     fun tapHaptic() = haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -128,6 +156,7 @@ fun MagicRemoteScreen(
             .background(bg)
             .statusBarsPadding()
             .navigationBarsPadding()
+            .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -179,12 +208,15 @@ fun MagicRemoteScreen(
                         tapHaptic()
                         statusText = "Scanning Wi-Fi..."
                         scope.launch {
-                            val tvs = client.discoverTvs()
+                            val tvs = runCatching { client.discoverTvs() }.getOrElse {
+                                statusText = "Scan failed: ${it.localizedMessage ?: "Wi-Fi unavailable"}"
+                                return@launch
+                            }
                             if (tvs.isNotEmpty()) {
                                 tvIp = tvs.first().ip
                                 statusText = "Found ${tvs.size} TV(s)"
                             } else {
-                                statusText = "No TV found via SSDP"
+                                statusText = "No TV found - enter IP manually"
                             }
                         }
                     },
@@ -277,7 +309,10 @@ fun MagicRemoteScreen(
                 colors = ButtonDefaults.buttonColors(containerColor = keyBg)
             ) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back") }
             Button(
-                onClick = { tapHaptic(); onToggleGyro() },
+                onClick = {
+                    tapHaptic()
+                    if (gyroAvailable) onToggleGyro() else statusText = "No gyroscope on this phone"
+                },
                 modifier = Modifier.weight(1f),
                 colors = ButtonDefaults.buttonColors(containerColor = if (gyroActive) lgRed else keyBg)
             ) { Text("Gyro", fontSize = 12.sp, color = Color.White) }
@@ -351,7 +386,7 @@ fun MagicRemoteScreen(
                     modifier = Modifier.fillMaxWidth(),
                     colors = ButtonDefaults.buttonColors(containerColor = keyBg)
                 ) { Icon(Icons.AutoMirrored.Filled.VolumeOff, contentDescription = "Mute") }
-                Button(onClick = { tapHaptic(); client.sendButton("PLAY") }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = keyBg)) { Icon(Icons.Default.PlayArrow, contentDescription = "Play") }
+                Button(onClick = { tapHaptic(); client.sendSsap("ssap://media.controls/play") }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = keyBg)) { Icon(Icons.Default.PlayArrow, contentDescription = "Play") }
             }
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Button(onClick = { tapHaptic(); client.sendSsap("ssap://tv/channelUp") }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = keyBg)) { Text("CH ▲", fontSize = 12.sp) }

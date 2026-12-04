@@ -35,7 +35,13 @@ android {
         compose = true
     }
     composeOptions {
+        // Compose compiler 1.5.14 <-> Kotlin 1.9.24
         kotlinCompilerExtensionVersion = "1.5.14"
+    }
+    packaging {
+        resources {
+            excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
     }
 }
 

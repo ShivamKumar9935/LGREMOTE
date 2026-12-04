@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- LG-red rounded square inside the adaptive-icon safe zone -->
+    <path
+        android:fillColor="#FFA50034"
+        android:pathData="M30,34 h48 a6,6 0 0 1 6,6 v28 a6,6 0 0 1 -6,6 h-48 a6,6 0 0 1 -6,-6 v-28 a6,6 0 0 1 6,-6 z" />
+    <!-- Simple pointer / remote glyph -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M48,42 L48,66 L54,60 L58,69 L62,67 L58,58 L66,58 Z" />
+</vector>
