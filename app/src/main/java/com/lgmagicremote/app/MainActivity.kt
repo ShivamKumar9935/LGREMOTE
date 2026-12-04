@@ -286,6 +286,52 @@ fun MagicRemoteScreen(
             }
         }
 
+        // Streaming App Launchers
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+            val appButtonModifier = Modifier.weight(1f)
+            val appPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp)
+
+            Button(
+                onClick = {
+                    tapHaptic()
+                    client.launchAppByTitle("ZEE5", listOf("zee5", "zee 5"), listOf("zee5"))
+                },
+                modifier = appButtonModifier,
+                contentPadding = appPadding,
+                colors = ButtonDefaults.buttonColors(containerColor = keyBg)
+            ) { Text("ZEE5", fontSize = 11.sp, color = Color.White) }
+
+            Button(
+                onClick = {
+                    tapHaptic()
+                    client.launchAppByTitle("Disney+ Hotstar", listOf("hotstar"), listOf("hotstar"))
+                },
+                modifier = appButtonModifier,
+                contentPadding = appPadding,
+                colors = ButtonDefaults.buttonColors(containerColor = keyBg)
+            ) { Text("Hotstar", fontSize = 11.sp, color = Color.White) }
+
+            Button(
+                onClick = {
+                    tapHaptic()
+                    client.sendSsap("ssap://system.launcher/launch", JSONObject().put("id", "youtube.leanback.v4"))
+                },
+                modifier = appButtonModifier,
+                contentPadding = appPadding,
+                colors = ButtonDefaults.buttonColors(containerColor = keyBg)
+            ) { Text("YouTube", fontSize = 11.sp, color = Color.White) }
+
+            Button(
+                onClick = {
+                    tapHaptic()
+                    client.sendSsap("ssap://system.launcher/launch", JSONObject().put("id", "com.webos.app.browser"))
+                },
+                modifier = appButtonModifier,
+                contentPadding = appPadding,
+                colors = ButtonDefaults.buttonColors(containerColor = keyBg)
+            ) { Text("Browser", fontSize = 11.sp, color = Color.White) }
+        }
+
         if (showNumPad) {
             Column(
                 modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(cardBg).padding(8.dp),
@@ -435,52 +481,6 @@ fun MagicRemoteScreen(
                     colors = ButtonDefaults.buttonColors(containerColor = col)
                 ) {}
             }
-        }
-
-        // Streaming App Launchers
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-            val appButtonModifier = Modifier.weight(1f)
-            val appPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp)
-
-            Button(
-                onClick = {
-                    tapHaptic()
-                    client.launchAppByTitle("ZEE5", listOf("zee5", "zee 5"), listOf("zee5"))
-                },
-                modifier = appButtonModifier,
-                contentPadding = appPadding,
-                colors = ButtonDefaults.buttonColors(containerColor = keyBg)
-            ) { Text("ZEE5", fontSize = 11.sp, color = Color.White) }
-
-            Button(
-                onClick = {
-                    tapHaptic()
-                    client.launchAppByTitle("Disney+ Hotstar", listOf("hotstar"), listOf("hotstar"))
-                },
-                modifier = appButtonModifier,
-                contentPadding = appPadding,
-                colors = ButtonDefaults.buttonColors(containerColor = keyBg)
-            ) { Text("Hotstar", fontSize = 11.sp, color = Color.White) }
-
-            Button(
-                onClick = {
-                    tapHaptic()
-                    client.sendSsap("ssap://system.launcher/launch", JSONObject().put("id", "youtube.leanback.v4"))
-                },
-                modifier = appButtonModifier,
-                contentPadding = appPadding,
-                colors = ButtonDefaults.buttonColors(containerColor = keyBg)
-            ) { Text("YouTube", fontSize = 11.sp, color = Color.White) }
-
-            Button(
-                onClick = {
-                    tapHaptic()
-                    client.sendSsap("ssap://system.launcher/launch", JSONObject().put("id", "com.webos.app.browser"))
-                },
-                modifier = appButtonModifier,
-                contentPadding = appPadding,
-                colors = ButtonDefaults.buttonColors(containerColor = keyBg)
-            ) { Text("Browser", fontSize = 11.sp, color = Color.White) }
         }
 
         // TV Keyboard Text Sender
