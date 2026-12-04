@@ -24,6 +24,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -127,7 +128,10 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     override fun onDestroy() {
         super.onDestroy()
         tvClient.onStatusChange = null
+        tvClient.onAudioState = null
+        tvClient.onMacDiscovered = null
         tvClient.disconnect()
+        tvClient.shutdown()
     }
 }
 
@@ -146,6 +150,7 @@ fun MagicRemoteScreen(
     var statusText by remember { mutableStateOf("Disconnected") }
     var isPaired by remember { mutableStateOf(false) }
     var isMuted by remember { mutableStateOf(false) }
+    var tvVolume by remember { mutableStateOf(-1) }
     var showNumPad by remember { mutableStateOf(false) }
     var kbText by remember { mutableStateOf("") }
 
@@ -154,7 +159,17 @@ fun MagicRemoteScreen(
             isPaired = paired
             statusText = msg
         }
-        onDispose { client.onStatusChange = null }
+        client.onAudioState = { muted, volume ->
+            isMuted = muted
+            tvVolume = volume
+        }
+        // The TV knows its own MAC; fill the Wake-on-LAN field automatically after pairing.
+        client.onMacDiscovered = { mac -> tvMac = mac }
+        onDispose {
+            client.onStatusChange = null
+            client.onAudioState = null
+            client.onMacDiscovered = null
+        }
     }
 
     val tfColors = OutlinedTextFieldDefaults.colors(
@@ -251,6 +266,7 @@ fun MagicRemoteScreen(
                     onClick = {
                         tapHaptic()
                         if (tvIp.isNotBlank()) {
+                            client.cancelWake()
                             client.saveConnectionInfo(tvIp.trim(), tvMac.trim())
                             client.connect(tvIp.trim())
                         }
@@ -272,10 +288,8 @@ fun MagicRemoteScreen(
                     onClick = {
                         tapHaptic()
                         client.saveConnectionInfo(tvIp.trim(), tvMac.trim())
-                        scope.launch {
-                            val res = client.sendWakeOnLan(tvMac)
-                            statusText = if (res.isSuccess) "Wake packet sent!" else res.exceptionOrNull()?.message ?: "WoL error"
-                        }
+                        // Sends the magic packet, then reconnects automatically once the TV is up.
+                        client.wakeAndConnect(tvMac.trim(), tvIp.trim())
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = keyBg)
                 ) { Text("Wake", fontSize = 12.sp) }
@@ -294,7 +308,7 @@ fun MagicRemoteScreen(
             Button(
                 onClick = {
                     tapHaptic()
-                    client.launchAppByTitle("ZEE5", listOf("zee5", "zee 5"), listOf("zee5"))
+                    client.launchAppById("ZEE5", "com.zee5.app", listOf("zee5", "zee 5", "zee"))
                 },
                 modifier = appButtonModifier,
                 contentPadding = appPadding,
@@ -446,18 +460,33 @@ fun MagicRemoteScreen(
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Button(onClick = { tapHaptic(); client.sendSsap("ssap://audio/volumeUp") }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = keyBg)) { Text("VOL +", fontSize = 12.sp) }
-                Button(onClick = { tapHaptic(); client.sendSsap("ssap://audio/volumeDown") }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = keyBg)) { Text("VOL -", fontSize = 12.sp) }
+                Text(
+                    text = if (tvVolume >= 0) "$tvVolume" else "-",
+                    color = Color(0xFFE2E8F0),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.fillMaxWidth(),
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center
+                )
+                Button(onClick = { tapHaptic(); client.sendSsap("ssap://audio/volumeDown"), modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = keyBg)) { Text("VOL -", fontSize = 12.sp) }
             }
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Button(
                     onClick = {
                         tapHaptic()
-                        isMuted = !isMuted
-                        client.sendSsap("ssap://audio/setMute", JSONObject().put("mute", isMuted))
+                        // Optimistic flip; the TV's subscription update confirms/corrects it.
+                        val target = !isMuted
+                        isMuted = target
+                        client.sendSsap("ssap://audio/setMute", JSONObject().put("mute", target))
                     },
                     modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(containerColor = keyBg)
-                ) { Icon(Icons.AutoMirrored.Filled.VolumeOff, contentDescription = "Mute") }
+                    colors = ButtonDefaults.buttonColors(containerColor = if (isMuted) lgRed else keyBg)
+                ) {
+                    Icon(
+                        if (isMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
+                        contentDescription = if (isMuted) "Unmute" else "Mute"
+                    )
+                }
                 Button(onClick = { tapHaptic(); client.sendSsap("ssap://media.controls/play") }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = keyBg)) { Icon(Icons.Default.PlayArrow, contentDescription = "Play") }
             }
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {

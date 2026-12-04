@@ -7,16 +7,24 @@ import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Handler
 import android.os.Looper
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.DatagramPacket
 import java.net.DatagramSocket
@@ -69,8 +77,27 @@ class LgWebOsClient(context: Context) {
         }
     }
 
-    // Responses to requests made through request()
+    // Responses to requests made through request() (one-shot)
     private val callbacks = ConcurrentHashMap<String, (JSONObject) -> Unit>()
+
+    // Long-lived subscriptions (the TV keeps pushing updates under the same request id)
+    private val subscriptions = ConcurrentHashMap<String, (JSONObject) -> Unit>()
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var wakeJob: Job? = null
+
+    private var lastMuted = false
+    private var lastVolume = -1
+
+    /** Real mute/volume state as reported by the TV (volume is -1 if unknown). Main thread; replays latest. */
+    var onAudioState: ((muted: Boolean, volume: Int) -> Unit)? = null
+        set(value) {
+            field = value
+            value?.invoke(lastMuted, lastVolume)
+        }
+
+    /** Called on the main thread when the TV reports its own MAC address after pairing. */
+    var onMacDiscovered: ((mac: String) -> Unit)? = null
 
     // The TV uses a self-signed certificate on wss://:3001, so trust it. This is a LAN-only remote.
     private val client: OkHttpClient by lazy {
@@ -292,6 +319,10 @@ class LgWebOsClient(context: Context) {
                 val id = msg.optString("id")
 
                 if (id.isNotEmpty()) {
+                    subscriptions[id]?.let { cb ->
+                        mainHandler.post { cb(msg) }
+                        return
+                    }
                     callbacks.remove(id)?.let { cb ->
                         mainHandler.post { cb(msg) }
                         return
@@ -307,6 +338,8 @@ class LgWebOsClient(context: Context) {
                         isPaired = true
                         postStatus(true, "Paired ($ip)")
                         requestPointerSocket()
+                        subscribeAudioState()
+                        fetchTvMac()
                     }
                     type == "error" && id == REGISTER_ID -> {
                         // Pairing rejected (user pressed "No" / timed out / bad key).
@@ -356,6 +389,7 @@ class LgWebOsClient(context: Context) {
 
     private fun teardownAfterDrop() {
         callbacks.clear()
+        subscriptions.clear()
         isPaired = false
         pointerWs?.close(1000, null)
         pointerWs = null
@@ -397,6 +431,7 @@ class LgWebOsClient(context: Context) {
 
     fun disconnect() {
         isPaired = false
+        subscriptions.clear()
         val p = pointerWs
         val m = mainWs
         // Clear first so late callbacks from these sockets are ignored (see isCurrent()).
@@ -436,35 +471,179 @@ class LgWebOsClient(context: Context) {
         ws.send(req.toString())
     }
 
+    /** Subscribes to an SSAP URI; [onResult] is called on the main thread for every update the TV pushes. */
+    fun subscribe(uri: String, payload: JSONObject? = null, onResult: (JSONObject) -> Unit) {
+        val ws = mainWs
+        if (ws == null || !isPaired) return
+        val id = "sub_${reqCounter.incrementAndGet()}"
+        subscriptions[id] = onResult
+        val req = JSONObject().put("type", "subscribe").put("id", id).put("uri", uri)
+        if (payload != null) req.put("payload", payload)
+        ws.send(req.toString())
+    }
+
+    /** Keeps [onAudioState] in sync with the TV, so mute/volume reflect reality (also changes made with the physical remote). */
+    private fun subscribeAudioState() {
+        subscribe("ssap://audio/getVolume") { msg ->
+            val p = msg.optJSONObject("payload") ?: return@subscribe
+            val vs = p.optJSONObject("volumeStatus") // newer webOS nests the values here
+            val muted = when {
+                vs != null && vs.has("muteStatus") -> vs.optBoolean("muteStatus")
+                p.has("muted") -> p.optBoolean("muted")
+                p.has("mute") -> p.optBoolean("mute")
+                else -> return@subscribe
+            }
+            val volume = when {
+                vs != null && vs.has("volume") -> vs.optInt("volume", -1)
+                p.has("volume") -> p.optInt("volume", -1)
+                else -> lastVolume
+            }
+            lastMuted = muted
+            lastVolume = volume
+            onAudioState?.invoke(muted, volume)
+        }
+    }
+
+    /** Asks the TV for its own MAC (the interface that is actually connected) and remembers it for Wake-on-LAN. */
+    private fun fetchTvMac() {
+        request("ssap://com.webos.service.connectionmanager/getinfo") { msg ->
+            val p = msg.optJSONObject("payload") ?: return@request
+            val wired = p.optJSONObject("wiredInfo")?.optString("macAddress").orEmpty()
+            val wifi = p.optJSONObject("wifiInfo")?.optString("macAddress").orEmpty()
+            val raw = when {
+                p.optBoolean("isWiredConnected") && wired.isNotBlank() -> wired
+                p.optBoolean("isWifiConnected") && wifi.isNotBlank() -> wifi
+                wired.isNotBlank() -> wired
+                else -> wifi
+            }
+            val clean = raw.filter { it.isLetterOrDigit() }.uppercase()
+            if (!Regex("[0-9A-F]{12}").matches(clean)) return@request
+            val mac = clean.chunked(2).joinToString(":")
+            prefs.edit().putString("last_mac", mac).apply()
+            onMacDiscovered?.invoke(mac)
+        }
+    }
+
+    /**
+     * Sends Wake-on-LAN, then keeps trying to connect while the TV boots (up to ~45 s).
+     * Only auto-connects if this phone is already paired with the TV, so it never spams pairing prompts.
+     */
+    fun wakeAndConnect(mac: String, ip: String) {
+        wakeJob?.cancel()
+        wakeJob = scope.launch {
+            val res = sendWakeOnLan(mac)
+            if (res.isFailure) {
+                postStatus(isPaired, res.exceptionOrNull()?.message ?: "Wake-on-LAN error")
+                return@launch
+            }
+            if (isPaired) {
+                postStatus(true, "Wake packet sent")
+                return@launch
+            }
+            if (ip.isBlank() || !hasSavedKey(ip)) {
+                postStatus(false, "Wake packet sent - tap Pair once the TV is on")
+                return@launch
+            }
+            val start = System.currentTimeMillis()
+            val deadline = start + 45_000
+            while (isActive && !isPaired && System.currentTimeMillis() < deadline) {
+                val secs = (System.currentTimeMillis() - start) / 1000
+                val up = withContext(Dispatchers.IO) { portOpen(null, ip, 3000) || portOpen(null, ip, 3001) }
+                if (up) {
+                    connect(ip)
+                    // Give the handshake time to finish before deciding to retry.
+                    var waited = 0
+                    while (isActive && !isPaired && waited < 8_000) { delay(500); waited += 500 }
+                } else {
+                    postStatus(false, "Waking TV... (${secs}s)")
+                    delay(2_000)
+                }
+            }
+            if (isActive && !isPaired) postStatus(false, "TV didn't respond - tap Pair to retry")
+        }
+    }
+
+    /** Stops a pending wake-and-connect (e.g. when the user taps Pair manually). */
+    fun cancelWake() {
+        wakeJob?.cancel()
+        wakeJob = null
+    }
+
+    /** Releases background work. Call from Activity.onDestroy(). */
+    fun shutdown() {
+        cancelWake()
+        scope.cancel()
+    }
+
+    /**
+     * Launches an app by its exact webOS app id. If the TV rejects the id (wrong id / different
+     * region build), falls back to searching the TV's app list by [keywords].
+     */
+    fun launchAppById(label: String, id: String, keywords: List<String> = emptyList()) {
+        request("ssap://system.launcher/launch", JSONObject().put("id", id)) { res ->
+            if (res.optString("type") == "error") {
+                if (keywords.isNotEmpty()) {
+                    launchAppByTitle(label, keywords)
+                } else {
+                    postStatus(isPaired, "$label failed: ${res.optString("error", "launch error")} [$id]")
+                }
+            } else {
+                postStatus(isPaired, "Opening $label")
+            }
+        }
+    }
+
     /**
      * Launches an installed app by looking it up in the TV's own app list, so it works
      * whatever internal app id the TV's region/firmware uses. [fallbackIds] are tried if the
      * list can't be read.
      */
     fun launchAppByTitle(label: String, keywords: List<String>, fallbackIds: List<String> = emptyList()) {
-        fun launch(id: String) =
-            sendSsap("ssap://system.launcher/launch", JSONObject().put("id", id))
+        fun launch(id: String) = request(
+            "ssap://system.launcher/launch",
+            JSONObject().put("id", id)
+        ) { res ->
+            if (res.optString("type") == "error") {
+                // Surface the TV's own reason so a bad app id is diagnosable.
+                postStatus(isPaired, "$label failed: ${res.optString("error", "launch error")} [$id]")
+            } else {
+                postStatus(isPaired, "Opening $label")
+            }
+        }
+
+        // First entry matching a keyword (keywords are tried in priority order) -> its app id.
+        fun find(arr: JSONArray?): String? {
+            if (arr == null) return null
+            for (kw in keywords) {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val appId = o.optString("id")
+                    val hay = (o.optString("title") + " " + appId).lowercase()
+                    if (hay.contains(kw)) return appId
+                }
+            }
+            return null
+        }
 
         request("ssap://com.webos.applicationManager/listLaunchPoints") { msg ->
             val points = msg.optJSONObject("payload")?.optJSONArray("launchPoints")
-            var found: String? = null
-            if (points != null) {
-                for (i in 0 until points.length()) {
-                    val o = points.optJSONObject(i) ?: continue
-                    val appId = o.optString("id")
-                    val hay = (o.optString("title") + " " + appId).lowercase()
-                    if (keywords.any { hay.contains(it) }) {
-                        found = appId
-                        break
-                    }
-                }
+            val fromPoints = find(points)
+            if (fromPoints != null) {
+                launch(fromPoints)
+                return@request
             }
-            when {
-                found != null -> launch(found)
-                points != null && points.length() > 0 ->
-                    postStatus(isPaired, "$label is not installed on this TV")
-                fallbackIds.isNotEmpty() -> fallbackIds.forEach { launch(it) }
-                else -> postStatus(isPaired, "Could not read the TV's app list")
+            // Not on the launcher list: some apps only show up in the full installed-app list.
+            request("ssap://com.webos.applicationManager/listApps") { appsMsg ->
+                val apps = appsMsg.optJSONObject("payload")?.optJSONArray("apps")
+                val fromApps = find(apps)
+                val readable = (points?.length() ?: 0) + (apps?.length() ?: 0)
+                when {
+                    fromApps != null -> launch(fromApps)
+                    readable > 0 ->
+                        postStatus(isPaired, "$label not found among ${apps?.length() ?: points?.length()} apps on this TV")
+                    fallbackIds.isNotEmpty() -> fallbackIds.forEach { launch(it) }
+                    else -> postStatus(isPaired, "Could not read the TV's app list")
+                }
             }
         }
     }
