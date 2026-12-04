@@ -468,7 +468,7 @@ fun MagicRemoteScreen(
                     modifier = Modifier.fillMaxWidth(),
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center
                 )
-                Button(onClick = { tapHaptic(); client.sendSsap("ssap://audio/volumeDown"), modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = keyBg)) { Text("VOL -", fontSize = 12.sp) }
+                Button(onClick = { tapHaptic(); client.sendSsap("ssap://audio/volumeDown") }, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = keyBg)) { Text("VOL -", fontSize = 12.sp) }
             }
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Button(
