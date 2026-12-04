@@ -64,7 +64,15 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         gyroSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
 
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
+            MaterialTheme(
+                colorScheme = darkColorScheme(
+                    primary = Color(0xFFA50034),
+                    onPrimary = Color.White,      // text/icons on every Button
+                    onSurface = Color.White,
+                    onSurfaceVariant = Color(0xFFE2E8F0),
+                    onBackground = Color.White
+                )
+            ) {
                 MagicRemoteScreen(
                     client = tvClient,
                     gyroActive = gyroActive,
@@ -87,6 +95,12 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private fun stopGyro() {
         sensorManager.unregisterListener(this)
         gyroActive = false
+    }
+
+    override fun onStart() {
+        super.onStart()
+        // Already paired with this TV before? Reconnect automatically (no prompt needed).
+        tvClient.autoConnect()
     }
 
     override fun onSensorChanged(event: SensorEvent?) {
@@ -143,6 +157,16 @@ fun MagicRemoteScreen(
         onDispose { client.onStatusChange = null }
     }
 
+    val tfColors = OutlinedTextFieldDefaults.colors(
+        focusedTextColor = Color.White,
+        unfocusedTextColor = Color.White,
+        cursorColor = Color.White,
+        focusedBorderColor = Color(0xFFE2E8F0),
+        unfocusedBorderColor = Color(0xFF64748B),
+        focusedPlaceholderColor = Color(0xFFCBD5E1),
+        unfocusedPlaceholderColor = Color(0xFFCBD5E1)
+    )
+
     fun tapHaptic() = haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
 
     val bg = Color(0xFF0B0D12)
@@ -174,7 +198,7 @@ fun MagicRemoteScreen(
                 ) {
                     Text("LG", color = Color.White, fontWeight = FontWeight.ExtraBold, fontSize = 11.sp)
                 }
-                Text("MAGIC REMOTE", color = Color(0xFFE2E8F0), fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Text("MAGIC REMOTE", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
             }
             Surface(
                 shape = RoundedCornerShape(999.dp),
@@ -182,7 +206,7 @@ fun MagicRemoteScreen(
             ) {
                 Text(
                     text = statusText,
-                    color = if (isPaired) Color(0xFF34D399) else Color(0xFF94A3B8),
+                    color = if (isPaired) Color(0xFF6EE7B7) else Color(0xFFF1F5F9),
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
@@ -197,6 +221,7 @@ fun MagicRemoteScreen(
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
+                    colors = tfColors,
                     value = tvIp,
                     onValueChange = { tvIp = it },
                     placeholder = { Text("TV IP (e.g. 192.168.1.50)", fontSize = 12.sp) },
@@ -206,7 +231,7 @@ fun MagicRemoteScreen(
                 Button(
                     onClick = {
                         tapHaptic()
-                        statusText = "Scanning Wi-Fi..."
+                        statusText = "Scanning Wi-Fi (a few seconds)..."
                         scope.launch {
                             val tvs = runCatching { client.discoverTvs() }.getOrElse {
                                 statusText = "Scan failed: ${it.localizedMessage ?: "Wi-Fi unavailable"}"
@@ -216,7 +241,7 @@ fun MagicRemoteScreen(
                                 tvIp = tvs.first().ip
                                 statusText = "Found ${tvs.size} TV(s)"
                             } else {
-                                statusText = "No TV found - enter IP manually"
+                                statusText = "No TV found - check Wi-Fi & LG Connect Apps, or enter IP"
                             }
                         }
                     },
@@ -236,6 +261,7 @@ fun MagicRemoteScreen(
 
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
+                    colors = tfColors,
                     value = tvMac,
                     onValueChange = { tvMac = it },
                     placeholder = { Text("TV MAC (Wake-on-LAN)", fontSize = 12.sp) },
@@ -341,8 +367,8 @@ fun MagicRemoteScreen(
             contentAlignment = Alignment.Center
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Text("AIR MOUSE TOUCHPAD", color = Color(0xFFCBD5E1), fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                Text("Drag to move pointer • Tap to click", color = Color(0xFF64748B), fontSize = 11.sp)
+                Text("AIR MOUSE TOUCHPAD", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text("Drag to move pointer • Tap to click", color = Color(0xFFE2E8F0), fontSize = 11.sp)
             }
         }
 
@@ -413,24 +439,54 @@ fun MagicRemoteScreen(
 
         // Streaming App Launchers
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
-            listOf(
-                "Netflix" to "netflix",
-                "Prime" to "amazon",
-                "YouTube" to "youtube.leanback.v4",
-                "Browser" to "com.webos.app.browser"
-            ).forEach { (label, appId) ->
-                Button(
-                    onClick = { tapHaptic(); client.sendSsap("ssap://system.launcher/launch", JSONObject().put("id", appId)) },
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = keyBg)
-                ) { Text(label, fontSize = 11.sp) }
-            }
+            val appButtonModifier = Modifier.weight(1f)
+            val appPadding = PaddingValues(horizontal = 4.dp, vertical = 10.dp)
+
+            Button(
+                onClick = {
+                    tapHaptic()
+                    client.launchAppByTitle("ZEE5", listOf("zee5", "zee 5"), listOf("zee5"))
+                },
+                modifier = appButtonModifier,
+                contentPadding = appPadding,
+                colors = ButtonDefaults.buttonColors(containerColor = keyBg)
+            ) { Text("ZEE5", fontSize = 11.sp, color = Color.White) }
+
+            Button(
+                onClick = {
+                    tapHaptic()
+                    client.launchAppByTitle("Disney+ Hotstar", listOf("hotstar"), listOf("hotstar"))
+                },
+                modifier = appButtonModifier,
+                contentPadding = appPadding,
+                colors = ButtonDefaults.buttonColors(containerColor = keyBg)
+            ) { Text("Hotstar", fontSize = 11.sp, color = Color.White) }
+
+            Button(
+                onClick = {
+                    tapHaptic()
+                    client.sendSsap("ssap://system.launcher/launch", JSONObject().put("id", "youtube.leanback.v4"))
+                },
+                modifier = appButtonModifier,
+                contentPadding = appPadding,
+                colors = ButtonDefaults.buttonColors(containerColor = keyBg)
+            ) { Text("YouTube", fontSize = 11.sp, color = Color.White) }
+
+            Button(
+                onClick = {
+                    tapHaptic()
+                    client.sendSsap("ssap://system.launcher/launch", JSONObject().put("id", "com.webos.app.browser"))
+                },
+                modifier = appButtonModifier,
+                contentPadding = appPadding,
+                colors = ButtonDefaults.buttonColors(containerColor = keyBg)
+            ) { Text("Browser", fontSize = 11.sp, color = Color.White) }
         }
 
         // TV Keyboard Text Sender
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
             OutlinedTextField(
+                colors = tfColors,
                 value = kbText,
                 onValueChange = { kbText = it },
                 placeholder = { Text("Type text to TV...", fontSize = 12.sp) },
