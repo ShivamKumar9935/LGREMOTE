@@ -1,22 +1,30 @@
 package com.lgmagicremote.app
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Handler
 import android.os.Looper
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
-import org.json.JSONArray
 import org.json.JSONObject
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.net.Socket
 import java.net.SocketTimeoutException
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
@@ -64,7 +72,6 @@ class LgWebOsClient(context: Context) {
             .hostnameVerifier { _, _ -> true }
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS)
-            .pingInterval(15, TimeUnit.SECONDS) // detect a dead TV connection
             .build()
     }
 
@@ -77,7 +84,41 @@ class LgWebOsClient(context: Context) {
 
     // ---------------------------------------------------------------- discovery
 
+    @Suppress("DEPRECATION")
+    private fun wifiNetwork(): Network? {
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        return cm.allNetworks.firstOrNull {
+            cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        }
+    }
+
+    private fun localIpv4(network: Network?): String? {
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val fromNet = network?.let { cm.getLinkProperties(it) }
+            ?.linkAddresses?.map { it.address }?.firstOrNull { it is Inet4Address }?.hostAddress
+        if (fromNet != null) return fromNet
+        return runCatching {
+            NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+                .filter { it.isUp && !it.isLoopback }
+                .flatMap { it.inetAddresses.toList() }
+                .firstOrNull { it is Inet4Address && it.isSiteLocalAddress }?.hostAddress
+        }.getOrNull()
+    }
+
+    /** Layer 1: SSDP. Layer 2: probe the /24 for webOS control ports. Results are merged. */
     suspend fun discoverTvs(timeoutMs: Int = 3000): List<DiscoveredTv> = withContext(Dispatchers.IO) {
+        val network = wifiNetwork()
+        val results = linkedMapOf<String, DiscoveredTv>()
+        coroutineScope {
+            val ssdp = async { runCatching { ssdpScan(network, timeoutMs) }.getOrDefault(emptyList()) }
+            val ports = async { runCatching { portScan(network) }.getOrDefault(emptyList()) }
+            ssdp.await().forEach { results[it.ip] = it }
+            ports.await().forEach { if (!results.containsKey(it.ip)) results[it.ip] = it }
+        }
+        results.values.toList()
+    }
+
+    private fun ssdpScan(network: Network?, timeoutMs: Int): List<DiscoveredTv> {
         val wifi = appContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
         val lock = wifi.createMulticastLock("lg_ssdp_lock").apply {
             setReferenceCounted(false)
@@ -85,20 +126,27 @@ class LgWebOsClient(context: Context) {
         }
         val results = linkedMapOf<String, DiscoveredTv>()
         try {
-            val query = (
+            fun query(st: String) = (
                 "M-SEARCH * HTTP/1.1\r\n" +
                     "HOST: 239.255.255.250:1900\r\n" +
                     "MAN: \"ssdp:discover\"\r\n" +
                     "MX: 2\r\n" +
-                    "ST: urn:lge-com:service:webos-second-screen:1\r\n\r\n"
+                    "ST: $st\r\n\r\n"
                 ).toByteArray(Charsets.UTF_8)
 
+            val queries = listOf(
+                "urn:lge-com:service:webos-second-screen:1",
+                "urn:schemas-upnp-org:device:MediaRenderer:1",
+                "ssdp:all"
+            ).map { query(it) }
+
             DatagramSocket().use { socket ->
+                network?.let { runCatching { it.bindSocket(socket) } } // force the Wi-Fi interface
                 socket.soTimeout = 500
                 val group = InetAddress.getByName("239.255.255.250")
-                // UDP is lossy: send the query twice.
-                repeat(2) { socket.send(DatagramPacket(query, query.size, group, 1900)) }
-
+                repeat(2) { // UDP is lossy
+                    queries.forEach { q -> socket.send(DatagramPacket(q, q.size, group, 1900)) }
+                }
                 val deadline = System.currentTimeMillis() + timeoutMs
                 val buf = ByteArray(4096)
                 while (System.currentTimeMillis() < deadline) {
@@ -108,6 +156,9 @@ class LgWebOsClient(context: Context) {
                         val ip = packet.address.hostAddress ?: continue
                         if (results.containsKey(ip)) continue
                         val text = String(packet.data, 0, packet.length, Charsets.UTF_8)
+                        val lower = text.lowercase()
+                        // ssdp:all returns every device on the LAN; keep only LG / webOS ones.
+                        if ("webos" !in lower && "lge" !in lower && "lg-" !in lower) continue
                         val server = text.lines()
                             .firstOrNull { it.startsWith("SERVER:", ignoreCase = true) }
                             ?.substringAfter(":")?.trim() ?: "LG webOS TV"
@@ -120,7 +171,29 @@ class LgWebOsClient(context: Context) {
         } finally {
             if (lock.isHeld) lock.release()
         }
-        results.values.toList()
+        return results.values.toList()
+    }
+
+    /** Fallback that needs no multicast: a TV with LG Connect Apps on listens on 3000 / 3001. */
+    private suspend fun portScan(network: Network?): List<DiscoveredTv> = coroutineScope {
+        val me = localIpv4(network) ?: return@coroutineScope emptyList()
+        val prefix = me.substringBeforeLast('.')
+        val own = me.substringAfterLast('.').toIntOrNull()
+        (1..254).filter { it != own }.map { host ->
+            async(Dispatchers.IO) {
+                val ip = "$prefix.$host"
+                val open = intArrayOf(3000, 3001).filter { port -> portOpen(network, ip, port) }
+                if (open.isEmpty()) null
+                else DiscoveredTv(ip, "LG webOS TV? (port ${open.joinToString("/")} open)")
+            }
+        }.awaitAll().filterNotNull()
+    }
+
+    private fun portOpen(network: Network?, ip: String, port: Int): Boolean = try {
+        val sock = network?.socketFactory?.createSocket() ?: Socket()
+        sock.use { it.connect(InetSocketAddress(ip, port), 400); true }
+    } catch (e: Exception) {
+        false
     }
 
     // ------------------------------------------------------------- wake-on-lan
@@ -233,6 +306,11 @@ class LgWebOsClient(context: Context) {
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 if (!isCurrent(webSocket)) return
+                if (!useTlsFallback && !isPaired) {
+                    // Newer webOS versions may close plain ws:// instead of refusing it.
+                    connect(ip, useTlsFallback = true)
+                    return
+                }
                 teardownAfterDrop()
                 postStatus(false, "Disconnected")
             }
@@ -329,22 +407,9 @@ class LgWebOsClient(context: Context) {
     }
 
     private fun buildRegisterJson(ip: String): JSONObject {
-        val permissions = JSONArray(
-            listOf(
-                "LAUNCH", "LAUNCH_WEBAPP", "APP_TO_APP", "CLOSE",
-                "TEST_OPEN", "TEST_PROTECTED", "CONTROL_AUDIO", "CONTROL_DISPLAY",
-                "CONTROL_INPUT_JOYSTICK", "CONTROL_INPUT_MEDIA_RECORDING",
-                "CONTROL_INPUT_MEDIA_PLAYBACK", "CONTROL_INPUT_TV", "CONTROL_POWER",
-                "READ_APP_STATUS", "READ_CURRENT_CHANNEL", "READ_INPUT_DEVICE_LIST",
-                "READ_NETWORK_STATE", "READ_RUNNING_APPS", "READ_TV_CHANNEL_LIST",
-                "WRITE_NOTIFICATION_TOAST", "READ_POWER_STATE", "READ_COUNTRY_INFO",
-                "CONTROL_INPUT_TEXT", "CONTROL_MOUSE_AND_KEYBOARD"
-            )
-        )
-        val manifest = JSONObject()
-            .put("manifestVersion", 1)
-            .put("appVersion", "1.1")
-            .put("permissions", permissions)
+        // Identical to the manifest used by the working Python bridge (server.py),
+        // including the "signed" block that many webOS versions require to show the pairing prompt.
+        val manifest = JSONObject(REGISTER_MANIFEST_JSON)
 
         val payload = JSONObject()
             .put("forcePairing", false)
@@ -364,5 +429,38 @@ class LgWebOsClient(context: Context) {
 
     private companion object {
         const val REGISTER_ID = "register_0"
+
+        const val REGISTER_MANIFEST_JSON = """
+{
+  "manifestVersion": 1,
+  "appVersion": "1.1",
+  "signed": {
+    "created": "20140509",
+    "appId": "com.lge.test",
+    "vendorId": "com.lge",
+    "localizedAppNames": {"": "LG Magic Remote"},
+    "localizedVendorNames": {"": "LG Electronics"},
+    "permissions": [
+      "TEST_SECURE", "CONTROL_INPUT_TEXT", "CONTROL_MOUSE_AND_KEYBOARD",
+      "READ_INSTALLED_APPS", "READ_LGE_SDX", "READ_NOTIFICATIONS",
+      "SEARCH", "WRITE_SETTINGS", "WRITE_NOTIFICATION_ALERT",
+      "CONTROL_POWER", "READ_CURRENT_CHANNEL", "READ_RUNNING_APPS",
+      "READ_UPDATE_INFO", "UPDATE_FROM_REMOTE_APP",
+      "READ_LGE_TV_INPUT_EVENTS", "READ_TV_CURRENT_TIME"
+    ],
+    "serial": "2f930e2d2cfe083771f68e4fe7bb07"
+  },
+  "permissions": [
+    "LAUNCH", "LAUNCH_WEBAPP", "APP_TO_APP", "CLOSE",
+    "TEST_OPEN", "TEST_PROTECTED", "CONTROL_AUDIO", "CONTROL_DISPLAY",
+    "CONTROL_INPUT_JOYSTICK", "CONTROL_INPUT_MEDIA_RECORDING",
+    "CONTROL_INPUT_MEDIA_PLAYBACK", "CONTROL_INPUT_TV", "CONTROL_POWER",
+    "READ_APP_STATUS", "READ_CURRENT_CHANNEL", "READ_INPUT_DEVICE_LIST",
+    "READ_NETWORK_STATE", "READ_RUNNING_APPS", "READ_TV_CHANNEL_LIST",
+    "WRITE_NOTIFICATION_TOAST", "READ_POWER_STATE", "READ_COUNTRY_INFO",
+    "CONTROL_INPUT_TEXT", "CONTROL_MOUSE_AND_KEYBOARD"
+  ]
+}
+"""
     }
 }
