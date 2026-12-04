@@ -28,6 +28,7 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.SSLContext
@@ -50,12 +51,26 @@ class LgWebOsClient(context: Context) {
     var isPaired: Boolean = false
         private set
 
-    /** Always invoked on the main thread. */
+    private var lastPaired = false
+    private var lastMessage = "Disconnected"
+
+    /** Always invoked on the main thread. Setting a listener replays the latest status. */
     var onStatusChange: ((paired: Boolean, message: String) -> Unit)? = null
+        set(value) {
+            field = value
+            value?.invoke(lastPaired, lastMessage)
+        }
 
     private fun postStatus(paired: Boolean, message: String) {
-        mainHandler.post { onStatusChange?.invoke(paired, message) }
+        mainHandler.post {
+            lastPaired = paired
+            lastMessage = message
+            onStatusChange?.invoke(paired, message)
+        }
     }
+
+    // Responses to requests made through request()
+    private val callbacks = ConcurrentHashMap<String, (JSONObject) -> Unit>()
 
     // The TV uses a self-signed certificate on wss://:3001, so trust it. This is a LAN-only remote.
     private val client: OkHttpClient by lazy {
@@ -77,6 +92,20 @@ class LgWebOsClient(context: Context) {
 
     fun getSavedIp(): String = prefs.getString("last_ip", "") ?: ""
     fun getSavedMac(): String = prefs.getString("last_mac", "") ?: ""
+
+    fun hasSavedKey(ip: String): Boolean = !prefs.getString("key_$ip", null).isNullOrEmpty()
+
+    /**
+     * Reconnects to the last TV if this phone has already been paired with it
+     * (the saved client-key means the TV will accept us without a prompt).
+     * Returns true if a connection attempt was started.
+     */
+    fun autoConnect(): Boolean {
+        val ip = getSavedIp()
+        if (ip.isBlank() || !hasSavedKey(ip) || isPaired || mainWs != null) return false
+        connect(ip)
+        return true
+    }
 
     fun saveConnectionInfo(ip: String, mac: String) {
         prefs.edit().putString("last_ip", ip).putString("last_mac", mac).apply()
@@ -262,6 +291,13 @@ class LgWebOsClient(context: Context) {
                 val type = msg.optString("type")
                 val id = msg.optString("id")
 
+                if (id.isNotEmpty()) {
+                    callbacks.remove(id)?.let { cb ->
+                        mainHandler.post { cb(msg) }
+                        return
+                    }
+                }
+
                 when {
                     type == "registered" -> {
                         val key = msg.optJSONObject("payload")?.optString("client-key")
@@ -319,6 +355,7 @@ class LgWebOsClient(context: Context) {
     }
 
     private fun teardownAfterDrop() {
+        callbacks.clear()
         isPaired = false
         pointerWs?.close(1000, null)
         pointerWs = null
@@ -383,6 +420,53 @@ class LgWebOsClient(context: Context) {
             .put("uri", uri)
         if (payload != null) req.put("payload", payload)
         ws.send(req.toString())
+    }
+
+    /** Sends an SSAP request and delivers the TV's response (success or error) on the main thread. */
+    fun request(uri: String, payload: JSONObject? = null, onResult: (JSONObject) -> Unit) {
+        val ws = mainWs
+        if (ws == null || !isPaired) {
+            postStatus(false, "Not connected - tap Pair")
+            return
+        }
+        val id = "req_${reqCounter.incrementAndGet()}"
+        callbacks[id] = onResult
+        val req = JSONObject().put("type", "request").put("id", id).put("uri", uri)
+        if (payload != null) req.put("payload", payload)
+        ws.send(req.toString())
+    }
+
+    /**
+     * Launches an installed app by looking it up in the TV's own app list, so it works
+     * whatever internal app id the TV's region/firmware uses. [fallbackIds] are tried if the
+     * list can't be read.
+     */
+    fun launchAppByTitle(label: String, keywords: List<String>, fallbackIds: List<String> = emptyList()) {
+        fun launch(id: String) =
+            sendSsap("ssap://system.launcher/launch", JSONObject().put("id", id))
+
+        request("ssap://com.webos.applicationManager/listLaunchPoints") { msg ->
+            val points = msg.optJSONObject("payload")?.optJSONArray("launchPoints")
+            var found: String? = null
+            if (points != null) {
+                for (i in 0 until points.length()) {
+                    val o = points.optJSONObject(i) ?: continue
+                    val appId = o.optString("id")
+                    val hay = (o.optString("title") + " " + appId).lowercase()
+                    if (keywords.any { hay.contains(it) }) {
+                        found = appId
+                        break
+                    }
+                }
+            }
+            when {
+                found != null -> launch(found)
+                points != null && points.length() > 0 ->
+                    postStatus(isPaired, "$label is not installed on this TV")
+                fallbackIds.isNotEmpty() -> fallbackIds.forEach { launch(it) }
+                else -> postStatus(isPaired, "Could not read the TV's app list")
+            }
+        }
     }
 
     fun sendButton(name: String) {
