@@ -26,11 +26,12 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: ''   # default includes the removed 'tools' package
 
       - name: Install SDK platform and build-tools
-        run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
+        run: sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0"
 
-      # Uses the committed Gradle wrapper (pinned to 8.7, which AGP 8.5.2 requires)
       - name: Set up Gradle (caching)
         uses: gradle/actions/setup-gradle@v4
 
